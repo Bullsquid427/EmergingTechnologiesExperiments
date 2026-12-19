@@ -18,8 +18,9 @@ let primaryAnchor = { x: VIEW_SIZE / 2, y: VIEW_SIZE / 2, active: false, vx: 0, 
 let repulsorAnchor = { x: 0, y: 0, active: false };
 let lastHandSeenTime = 0;
 
-const MIC_IGNITE_THRESHOLD = 0.045;
-const MIC_DECAY_THRESHOLD = 0.02;
+// Lower thresholds for normal speech
+const MIC_IGNITE_THRESHOLD = 0.015;
+const MIC_DECAY_THRESHOLD = 0.006;
 let isLit = false;
 let paletteIndex = 0;
 let lastPaletteShiftTime = 0;
@@ -152,10 +153,9 @@ function updateAudioState() {
     micLevel = 0;
   }
 
-  if (!isLit && micLevel > MIC_IGNITE_THRESHOLD) {
-    isLit = true;
-    pulseWave = 1;
-    shiftPaletteIfReady();
+ if (isLit && micLevel > MIC_IGNITE_THRESHOLD * 1.8) {
+  pulseWave = max(pulseWave, 0.85);
+  shiftPaletteIfReady();
   } else if (isLit && micLevel < MIC_DECAY_THRESHOLD) {
     isLit = false;
   }
@@ -323,14 +323,16 @@ function drawTips() {
     trailLayer.noStroke();
     if (isLit) {
       trailLayer.fill(palette.core[0], palette.core[1], 100, tip.life * 85);
-      trailLayer.circle(tip.x, tip.y, 3.2 + pulseWave * 2.5);
+      const r = (9 + tip.life * 6) + pulseWave * 6;
+      trailLayer.circle(tip.x, tip.y, r);
     } else {
       trailLayer.fill(0, 0, 62, tip.life * 45);
-      trailLayer.circle(tip.x, tip.y, 2);
+      trailLayer.circle(tip.x, tip.y, 6 + tip.life * 3);
     }
   }
 }
 
+// Optional: slightly larger steering reticle on the main canvas
 function drawSteeringReticle() {
   if (!primaryAnchor.active) return;
 
@@ -338,8 +340,8 @@ function drawSteeringReticle() {
   translate(viewOffsetX + primaryAnchor.x, primaryAnchor.y);
   noFill();
   stroke(isLit ? color(180, 220, 255, 110) : color(255, 55));
-  strokeWeight(1);
-  circle(0, 0, 14);
+  strokeWeight(1.5);
+  circle(0, 0, 28);
   pop();
 }
 
