@@ -204,7 +204,7 @@ function updateHandAnchors() {
       const dx = rawX - primaryAnchor.x;
       const dy = rawY - primaryAnchor.y;
 
-      if (hypot(dx, dy) > 3) {
+      if (Math.hypot(dx, dy) > 3) {
         const handLerp = 0.18;
         primaryAnchor.vx = lerp(primaryAnchor.vx, dx * handLerp, 0.4);
         primaryAnchor.vy = lerp(primaryAnchor.vy, dy * handLerp, 0.4);
