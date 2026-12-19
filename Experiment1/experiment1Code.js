@@ -2,32 +2,29 @@ let mic;
 let fft;
 let micLevel = 0;
 let audioActive = false;
+let audioReady = false;
 
 let handPose;
+let handTrackingReady = false;
 let video;
 let hands = [];
 
-// Square viewport inside the canvas (matches 480px video height)
 const VIEW_SIZE = 480;
 let viewOffsetX = 0;
 
-// Offscreen persistence layer for controlled mycelium growth & decay
 let trailLayer;
 
-// Smoothed hand steering state
 let primaryAnchor = { x: VIEW_SIZE / 2, y: VIEW_SIZE / 2, active: false, vx: 0, vy: 0 };
 let repulsorAnchor = { x: 0, y: 0, active: false };
 let lastHandSeenTime = 0;
 
-// Mic threshold + hysteresis state
 const MIC_IGNITE_THRESHOLD = 0.045;
 const MIC_DECAY_THRESHOLD = 0.02;
 let isLit = false;
 let paletteIndex = 0;
 let lastPaletteShiftTime = 0;
-let pulseWave = 0; // 0..1 outward luminescence wave on sharp peaks
+let pulseWave = 0;
 
-// Curated bioluminescent palettes (HSB: [hue, sat, bri])
 const PALETTES = [
   { name: 'teal',    core: [174, 85, 100], vein: [182, 70, 55] },
   { name: 'emerald', core: [148, 82, 100], vein: [158, 68, 52] },
@@ -35,7 +32,6 @@ const PALETTES = [
   { name: 'magenta', core: [315, 80, 100], vein: [285, 68, 56] }
 ];
 
-// Lightweight mycelium tip pool (capped to prevent clutter)
 const MAX_TIPS = 42;
 let tips = [];
 
@@ -43,42 +39,74 @@ async function setup() {
   const cnv = createCanvas(640, 480);
   viewOffsetX = (width - VIEW_SIZE) * 0.5;
 
-  video = createCapture(VIDEO);
-  video.size(640, 480);
-  video.hide();
-
-  handPose = await ml5.handPose({ flipped: true });
-  handPose.detectStart(video, gotHands);
-
-  cnv.mousePressed(() => {
-    userStartAudio();
-    audioActive = true;
-  });
-
   angleMode(DEGREES);
   rectMode(CORNER);
-
-  mic = new p5.AudioIn();
-  mic.start();
-  fft = new p5.FFT(0.8, 64);
-  fft.setInput(mic);
 
   trailLayer = createGraphics(VIEW_SIZE, VIEW_SIZE);
   trailLayer.colorMode(HSB, 360, 100, 100, 100);
   trailLayer.background(0, 0, 5);
 
-  // Single dormant seed node in the center
   tips.push(createTip(VIEW_SIZE * 0.5, VIEW_SIZE * 0.5, -90, 0));
+
+  cnv.mousePressed(async () => {
+    await initAudio();
+  });
+
+  await initHandPose();
+}
+
+async function initAudio() {
+  if (audioReady) return;
+  try {
+    await userStartAudio();
+    mic = new p5.AudioIn();
+    await new Promise((resolve) => {
+      mic.start(
+        () => resolve(),
+        () => resolve()
+      );
+    });
+    fft = new p5.FFT(0.8, 64);
+    fft.setInput(mic);
+    audioActive = true;
+    audioReady = true;
+  } catch (err) {
+    console.warn('Audio init failed:', err);
+  }
+}
+
+async function initHandPose() {
+  try {
+    if (typeof ml5 !== 'undefined' && typeof ml5.setBackend === 'function') {
+      try {
+        await ml5.setBackend('webgl');
+      } catch (_) {
+        // Ignore if backend setter is unavailable in this build
+      }
+    }
+
+    video = createCapture(VIDEO, { flipped: true });
+    video.size(640, 480);
+    video.hide();
+
+    handPose = await ml5.handPose({ flipped: true });
+    handPose.detectStart(video, gotHands);
+    handTrackingReady = true;
+  } catch (err) {
+    console.warn('HandPose init failed (running visual without tracking):', err);
+    handTrackingReady = false;
+  }
 }
 
 function draw() {
   background(4);
 
   updateAudioState();
-  updateHandAnchors();
+  if (handTrackingReady) {
+    updateHandAnchors();
+  }
   updateMycelium();
 
-  // Gentle persistence decay so abandoned trails return to near-black
   trailLayer.noStroke();
   trailLayer.fill(0, 0, 5, 3.2);
   trailLayer.rect(0, 0, VIEW_SIZE, VIEW_SIZE);
@@ -86,28 +114,44 @@ function draw() {
   drawSeed();
   drawTips();
 
-  // Composite the square mycelium viewport
   image(trailLayer, viewOffsetX, 0);
 
-  // Subtle square boundary hairline for readability
   noFill();
   stroke(255, 22);
   strokeWeight(1);
   rect(viewOffsetX, 0, VIEW_SIZE, VIEW_SIZE);
 
-  // Minimal hand-aim reticle (no raw webcam feed or full skeleton noise)
+  if (!audioReady) {
+    noStroke();
+    fill(255, 110);
+    textSize(12);
+    textAlign(CENTER, CENTER);
+    text('Click canvas to enable mic', viewOffsetX + VIEW_SIZE * 0.5, height - 18);
+  }
+
   drawSteeringReticle();
 }
 
 function gotHands(results) {
-  hands = results;
+  hands = results || [];
 }
 
 function updateAudioState() {
-  micLevel = audioActive ? mic.getLevel() : 0;
-  const spectrum = audioActive ? fft.analyze() : null;
+  if (!audioActive || !mic || !fft) {
+    micLevel = 0;
+    isLit = false;
+    pulseWave = max(0, pulseWave - 0.025);
+    return;
+  }
 
-  // Hysteresis gate prevents strobing around the threshold
+  let spectrum = null;
+  try {
+    micLevel = mic.getLevel() || 0;
+    spectrum = fft.analyze();
+  } catch (_) {
+    micLevel = 0;
+  }
+
   if (!isLit && micLevel > MIC_IGNITE_THRESHOLD) {
     isLit = true;
     pulseWave = 1;
@@ -116,14 +160,12 @@ function updateAudioState() {
     isLit = false;
   }
 
-  // Sharp transient above threshold triggers a color step + pulse
   if (isLit && micLevel > MIC_IGNITE_THRESHOLD * 2.1) {
     pulseWave = max(pulseWave, 0.85);
     shiftPaletteIfReady();
   }
 
-  // Optional subtle high-frequency bias when spectrum is active
-  if (spectrum && isLit) {
+  if (Array.isArray(spectrum) && spectrum.length >= 64 && isLit) {
     let highs = 0;
     for (let i = 32; i < spectrum.length; i++) highs += spectrum[i];
     const highRatio = highs / (32 * 255);
@@ -150,9 +192,8 @@ function updateHandAnchors() {
 
   for (let i = 0; i < hands.length; i++) {
     const hand = hands[i];
-    if (!hand.keypoints || hand.keypoints.length < 10) continue;
+    if (!hand || !hand.keypoints || hand.keypoints.length < 10) continue;
 
-    // Average wrist (0) and middle MCP (9) for a steadier steering point than a single fingertip
     const wrist = hand.keypoints[0];
     const mid = hand.keypoints[9];
     const rawX = constrain(((wrist.x + mid.x) * 0.5) - viewOffsetX, 0, VIEW_SIZE);
@@ -163,13 +204,12 @@ function updateHandAnchors() {
       const dx = rawX - primaryAnchor.x;
       const dy = rawY - primaryAnchor.y;
 
-      // Deadzone suppresses tiny landmark jitter
       if (hypot(dx, dy) > 3) {
-        const smooth = 0.18;
-        primaryAnchor.vx = lerp(primaryAnchor.vx, dx * smooth, 0.4);
-        primaryAnchor.vy = lerp(primaryAnchor.vy, dy * smooth, 0.4);
-        primaryAnchor.x = lerp(primaryAnchor.x, rawX, smooth);
-        primaryAnchor.y = lerp(primaryAnchor.y, rawY, smooth);
+        const handLerp = 0.18;
+        primaryAnchor.vx = lerp(primaryAnchor.vx, dx * handLerp, 0.4);
+        primaryAnchor.vy = lerp(primaryAnchor.vy, dy * handLerp, 0.4);
+        primaryAnchor.x = lerp(primaryAnchor.x, rawX, handLerp);
+        primaryAnchor.y = lerp(primaryAnchor.y, rawY, handLerp);
       }
       primaryAnchor.active = true;
       lastHandSeenTime = now;
@@ -202,9 +242,8 @@ function createTip(x, y, angle, generation) {
 
 function updateMycelium() {
   const palette = PALETTES[paletteIndex];
-  const handSpeed = hypot(primaryAnchor.vx, primaryAnchor.vy);
+  const handSpeed = Math.hypot(primaryAnchor.vx, primaryAnchor.vy);
 
-  // Spawn a guided runner only when a hand is actively steering
   if (primaryAnchor.active && tips.length < MAX_TIPS && frameCount % 6 === 0) {
     const aimAngle = atan2(primaryAnchor.vy, primaryAnchor.vx);
     const spawnAngle = handSpeed > 0.4 ? aimAngle + random(-28, 28) : random(360);
@@ -222,12 +261,10 @@ function updateMycelium() {
       tip.angle += diff * 0.08 + random(-6, 6);
       tip.life = min(1.0, tip.life + 0.015);
     } else {
-      // Without hand guidance, outer tips starve and recede
       tip.angle += random(-4, 4);
       tip.life -= 0.012;
     }
 
-    // Second hand gently parts/repels nearby filaments into negative-space channels
     if (repulsorAnchor.active) {
       const d = dist(tip.x, tip.y, repulsorAnchor.x, repulsorAnchor.y);
       if (d < 110) {
@@ -239,17 +276,14 @@ function updateMycelium() {
     tip.x += cos(tip.angle) * tip.speed;
     tip.y += sin(tip.angle) * tip.speed;
 
-    // Keep tips inside the square
     if (tip.x < 4 || tip.x > VIEW_SIZE - 4 || tip.y < 4 || tip.y > VIEW_SIZE - 4) {
       tip.life -= 0.08;
     }
 
-    // Occasional fork on brisk hand movement
     if (handSpeed > 3.2 && tips.length < MAX_TIPS && random() < 0.025) {
       tips.push(createTip(tip.x, tip.y, tip.angle + random(-35, 35), tip.generation + 1));
     }
 
-    // Draw segment onto persistence layer
     trailLayer.strokeCap(ROUND);
     if (isLit) {
       const [h, s, b] = tip.life > 0.65 ? palette.core : palette.vein;
@@ -257,13 +291,11 @@ function updateMycelium() {
       trailLayer.stroke(h, s, min(100, b + boost), tip.life * 68);
       trailLayer.strokeWeight(tip.life > 0.65 ? 2.4 : 1.4);
     } else {
-      // Monochrome slate below mic threshold
       trailLayer.stroke(0, 0, 48, tip.life * 32);
       trailLayer.strokeWeight(1.2);
     }
     trailLayer.line(prevX, prevY, tip.x, tip.y);
 
-    // Prune dead tips; always preserve the central seed
     if (tip.life <= 0.05 && tips.length > 1) {
       tips.splice(i, 1);
     }
