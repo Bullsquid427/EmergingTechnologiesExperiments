@@ -1,24 +1,32 @@
-let mic;
-let fft;
+// Native Web Audio microphone & analysis state (no p5.AudioIn / no output routing)
+let audioCtx = null;
+let analyser = null;
+let timeDomainData = null;
+let freqData = null;
+let micStream = null;
 let micLevel = 0;
 let audioActive = false;
 let audioReady = false;
 
+// ml5 HandPose state
 let handPose;
 let handTrackingReady = false;
 let video;
 let hands = [];
 
+// Square viewport inside the canvas
 const VIEW_SIZE = 480;
 let viewOffsetX = 0;
 
+// Offscreen persistence layer for controlled mycelium growth & decay
 let trailLayer;
 
+// Smoothed hand steering state
 let primaryAnchor = { x: VIEW_SIZE / 2, y: VIEW_SIZE / 2, active: false, vx: 0, vy: 0 };
 let repulsorAnchor = { x: 0, y: 0, active: false };
 let lastHandSeenTime = 0;
 
-// Lower thresholds for normal speech
+// Mic threshold + hysteresis state
 const MIC_IGNITE_THRESHOLD = 0.015;
 const MIC_DECAY_THRESHOLD = 0.006;
 let isLit = false;
@@ -26,6 +34,7 @@ let paletteIndex = 0;
 let lastPaletteShiftTime = 0;
 let pulseWave = 0;
 
+// Curated bioluminescent palettes (HSB: [hue, sat, bri])
 const PALETTES = [
   { name: 'teal',    core: [174, 85, 100], vein: [182, 70, 55] },
   { name: 'emerald', core: [148, 82, 100], vein: [158, 68, 52] },
@@ -33,6 +42,7 @@ const PALETTES = [
   { name: 'magenta', core: [315, 80, 100], vein: [285, 68, 56] }
 ];
 
+// Lightweight mycelium tip pool
 const MAX_TIPS = 42;
 let tips = [];
 
@@ -47,6 +57,7 @@ async function setup() {
   trailLayer.colorMode(HSB, 360, 100, 100, 100);
   trailLayer.background(0, 0, 5);
 
+  // Single dormant seed node in the center
   tips.push(createTip(VIEW_SIZE * 0.5, VIEW_SIZE * 0.5, -90, 0));
 
   cnv.mousePressed(async () => {
@@ -59,20 +70,36 @@ async function setup() {
 async function initAudio() {
   if (audioReady) return;
   try {
-    await userStartAudio();
-    mic = new p5.AudioIn();
-    await new Promise((resolve) => {
-      mic.start(
-        () => resolve(),
-        () => resolve()
-      );
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new AudioContextClass();
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
+
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true
+      },
+      video: false
     });
-    fft = new p5.FFT(0.8, 64);
-    fft.setInput(mic);
+
+    const source = audioCtx.createMediaStreamSource(micStream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 128;
+    analyser.smoothingTimeConstant = 0.8;
+
+    // Deliberately NOT connected to audioCtx.destination to avoid feedback
+    source.connect(analyser);
+
+    timeDomainData = new Float32Array(analyser.fftSize);
+    freqData = new Uint8Array(analyser.frequencyBinCount);
+
     audioActive = true;
     audioReady = true;
   } catch (err) {
-    console.warn('Audio init failed:', err);
+    console.warn('Web Audio mic init failed:', err);
   }
 }
 
@@ -108,6 +135,7 @@ function draw() {
   }
   updateMycelium();
 
+  // Gentle persistence decay so abandoned trails return to near-black
   trailLayer.noStroke();
   trailLayer.fill(0, 0, 5, 3.2);
   trailLayer.rect(0, 0, VIEW_SIZE, VIEW_SIZE);
@@ -117,19 +145,13 @@ function draw() {
 
   image(trailLayer, viewOffsetX, 0);
 
+  // Subtle square boundary hairline
   noFill();
   stroke(255, 22);
   strokeWeight(1);
   rect(viewOffsetX, 0, VIEW_SIZE, VIEW_SIZE);
 
-  if (!audioReady) {
-    noStroke();
-    fill(255, 110);
-    textSize(12);
-    textAlign(CENTER, CENTER);
-    text('Click canvas to enable mic', viewOffsetX + VIEW_SIZE * 0.5, height - 18);
-  }
-
+  drawHud();
   drawSteeringReticle();
 }
 
@@ -138,40 +160,42 @@ function gotHands(results) {
 }
 
 function updateAudioState() {
-  if (!audioActive || !mic || !fft) {
+  if (!audioActive || !analyser) {
     micLevel = 0;
     isLit = false;
     pulseWave = max(0, pulseWave - 0.025);
     return;
   }
 
-  let spectrum = null;
-  try {
-    micLevel = mic.getLevel() || 0;
-    spectrum = fft.analyze();
-  } catch (_) {
-    micLevel = 0;
-  }
+  analyser.getFloatTimeDomainData(timeDomainData);
+  analyser.getByteFrequencyData(freqData);
 
- if (isLit && micLevel > MIC_IGNITE_THRESHOLD * 1.8) {
-  pulseWave = max(pulseWave, 0.85);
-  shiftPaletteIfReady();
+  let sumSq = 0;
+  for (let i = 0; i < timeDomainData.length; i++) {
+    const s = timeDomainData[i];
+    sumSq += s * s;
+  }
+  micLevel = Math.sqrt(sumSq / timeDomainData.length);
+
+  if (!isLit && micLevel > MIC_IGNITE_THRESHOLD) {
+    isLit = true;
+    pulseWave = 1;
+    shiftPaletteIfReady();
   } else if (isLit && micLevel < MIC_DECAY_THRESHOLD) {
     isLit = false;
   }
 
-  if (isLit && micLevel > MIC_IGNITE_THRESHOLD * 2.1) {
+  if (isLit && micLevel > MIC_IGNITE_THRESHOLD * 1.8) {
     pulseWave = max(pulseWave, 0.85);
     shiftPaletteIfReady();
   }
 
-  if (Array.isArray(spectrum) && spectrum.length >= 64 && isLit) {
-    let highs = 0;
-    for (let i = 32; i < spectrum.length; i++) highs += spectrum[i];
-    const highRatio = highs / (32 * 255);
-    if (highRatio > 0.45) {
-      pulseWave = max(pulseWave, 0.45);
-    }
+  const half = Math.floor(freqData.length / 2);
+  let highs = 0;
+  for (let i = half; i < freqData.length; i++) highs += freqData[i];
+  const highRatio = highs / ((freqData.length - half) * 255);
+  if (isLit && highRatio > 0.45) {
+    pulseWave = max(pulseWave, 0.45);
   }
 
   pulseWave = max(0, pulseWave - 0.025);
@@ -332,7 +356,20 @@ function drawTips() {
   }
 }
 
-// Optional: slightly larger steering reticle on the main canvas
+function drawHud() {
+  noStroke();
+  fill(255, 110);
+  textSize(11);
+  textAlign(LEFT, TOP);
+
+  if (!audioReady) {
+    text('Click canvas to enable mic', 12, 12);
+  } else {
+    const pal = PALETTES[paletteIndex].name;
+    text(`mic: ${nf(micLevel, 1, 4)} | ${isLit ? 'LIT (' + pal + ')' : 'MONO'}`, 12, 12);
+  }
+}
+
 function drawSteeringReticle() {
   if (!primaryAnchor.active) return;
 
